@@ -7,22 +7,57 @@ import java.util.Collections
 import java.util.HashMap
 import java.util.HashSet
 
-/** Small literal replacement engine with the x, s, and n variables used by the colloquializer. */
+/** Literal and pattern replacements over the original text. */
 object TextReplacementEngine {
     private var cachedJson: String? = null
+    private var cachedSuffixes: String? = null
     private var cachedRules: CompiledRules? = null
 
     @JvmStatic
     @Throws(JSONException::class)
-    fun transform(text: String?, rulesJson: String?): String =
-        transformText(text, loadRules(rulesJson))
+    fun transform(text: String?, rulesJson: String?, suffixTable: String): String =
+        transformText(text, loadRules(rulesJson, suffixTable))
+
+    internal fun coveredRules(rulesJson: String, suffixTable: String): List<Overlap> {
+        val compiled = loadRules(rulesJson, suffixTable)
+        return compiled.rules.mapNotNull { specific ->
+            val examples = when {
+                !specific.pattern -> listOf(specific.source)
+                specific.segments.all { it.type == SegmentType.LITERAL || it.type == SegmentType.SEPARATOR } ->
+                    listOf("", " ", "\u200c", " \u200c ", "\t").map { specific.source.replace("s", it) }
+                else -> return@mapNotNull null
+            }
+            val indexed = compiled.byFirstCharacter[foldCharacter(examples.first().first())].orEmpty()
+            val general = sequenceOf(indexed, compiled.flexibleRules).flatten().firstOrNull { rule ->
+                rule !== specific && rule.pattern && rule.exceptions.isEmpty() &&
+                    (rule.segments.any { it.type in broadSegments } ||
+                        (!specific.pattern && rule.segments.any { it.type == SegmentType.SEPARATOR })) &&
+                    examples.all { text ->
+                        val expected = fullReplacement(specific, text, compiled.suffixes)
+                        expected != null && fullReplacement(rule, text, compiled.suffixes) == expected
+                    }
+            }
+            general?.let { Overlap(specific.index, it.source) }
+        }.sortedBy { it.index }
+    }
+
+    internal data class Overlap(val index: Int, val broaderSource: String)
+
+    private val broadSegments = setOf(SegmentType.WILDCARD, SegmentType.NEGATION, SegmentType.PAST_SUFFIX)
+
+    private fun fullReplacement(rule: Rule, text: String, suffixes: List<PastSuffixTable.Entry>): String? {
+        if (!hasWordBoundary(text, 0)) return null
+        val match = matchSegments(text, 0, rule, 0, Captures(), suffixes) ?: return null
+        return if (match.end == text.length) expand(rule.replacement, match.captures) else null
+    }
 
     @Synchronized
     @Throws(JSONException::class)
-    private fun loadRules(json: String?): CompiledRules {
+    private fun loadRules(json: String?, suffixTable: String): CompiledRules {
         val sourceJson = json ?: "[]"
-        if (sourceJson == cachedJson && cachedRules != null) return cachedRules!!
+        if (sourceJson == cachedJson && suffixTable == cachedSuffixes && cachedRules != null) return cachedRules!!
 
+        val suffixes = PastSuffixTable.parse(suffixTable)
         val input = JSONArray(sourceJson)
         val rules = ArrayList<Rule>(input.length())
         for (i in 0 until input.length()) {
@@ -50,23 +85,27 @@ object TextReplacementEngine {
                     exceptions.add(item.trim())
                 }
             }
-            rules.add(compileRule(source, replacement, exceptions))
+            rules.add(compileRule(i, source, replacement, exceptions))
         }
         rules.sortWith { left, right -> right.priority.compareTo(left.priority) }
-        val compiled = CompiledRules(rules)
+        val compiled = CompiledRules(rules, suffixes)
         cachedRules = compiled
         cachedJson = sourceJson
+        cachedSuffixes = suffixTable
         return compiled
     }
 
     @Throws(JSONException::class)
-    private fun compileRule(source: String, replacement: String, exceptions: List<String>): Rule {
+    private fun compileRule(ruleIndex: Int, key: String, destination: String, exceptions: List<String>): Rule {
+        val source = key.replace("m", "nمیs")
+        val replacement = destination.replace("m", "nمیs")
         val segments = ArrayList<Segment>()
         val literal = StringBuilder()
         val sourceWildcards = HashSet<Int>()
         var nextImplicitWildcard = 0
         var sCount = 0
         var nCount = 0
+        var pCount = 0
         var minimumWidth = 0
         var index = 0
 
@@ -84,11 +123,14 @@ object TextReplacementEngine {
                     nextImplicitWildcard = token.nextImplicitIndex
                     index = token.endIndex
                 }
-                's', 'n' -> {
+                's', 'n', 'p' -> {
                     flushLiteral(segments, literal)
-                    val variable = if (character == 's') SegmentType.SEPARATOR else SegmentType.NEGATION
+                    val variable = when (character) {
+                        's' -> { sCount++; SegmentType.SEPARATOR }
+                        'n' -> { nCount++; SegmentType.NEGATION }
+                        else -> { pCount++; SegmentType.PAST_SUFFIX }
+                    }
                     segments.add(Segment(variable, null))
-                    if (variable == SegmentType.SEPARATOR) sCount++ else nCount++
                     index++
                 }
                 else -> {
@@ -101,17 +143,18 @@ object TextReplacementEngine {
         flushLiteral(segments, literal)
 
         if (minimumWidth == 0) throw JSONException("A rule must contain a literal or x.")
-        if (sCount > 1 || nCount > 1) {
-            throw JSONException("A rule can use s and n at most once each.")
+        if (sCount > 1 || nCount > 1 || pCount > 1) {
+            throw JSONException("Each variable n, s, or p can appear only once; m already includes n and s.")
         }
         val replacementWildcards = wildcardIndices(replacement)
         if (!sourceWildcards.containsAll(replacementWildcards) ||
             (containsVariable(replacement, 's') && sCount == 0) ||
-            (containsVariable(replacement, 'n') && nCount == 0)
+            (containsVariable(replacement, 'n') && nCount == 0) ||
+            (containsVariable(replacement, 'p') && pCount == 0)
         ) {
             throw JSONException("Destination variables must also appear in the source.")
         }
-        return Rule(source, replacement, segments, ArrayList(exceptions))
+        return Rule(ruleIndex, key, replacement, segments, ArrayList(exceptions))
     }
 
     private fun containsVariable(value: String?, variable: Char): Boolean =
@@ -157,6 +200,10 @@ object TextReplacementEngine {
         var copiedUntil = 0
         var index = 0
         while (index < source.length) {
+            if (!hasWordBoundary(source, index)) {
+                index++
+                continue
+            }
             val indexed = compiled.byFirstCharacter[foldCharacter(source[index])]
             var indexedIndex = 0
             var flexibleIndex = 0
@@ -175,8 +222,7 @@ object TextReplacementEngine {
                     else -> compiled.flexibleRules[flexibleIndex++]
                 }
 
-                if (!hasWordBoundary(source, index)) continue
-                val candidate = matchSegments(source, index, rule, 0, Captures())
+                val candidate = matchSegments(source, index, rule, 0, Captures(), compiled.suffixes)
                 if (candidate != null && hasWordBoundary(source, candidate.end) &&
                     !isExactException(source, index, candidate.end, rule.exceptions) &&
                     !hasAdjacentException(source, index, candidate.end, rule.exceptions)
@@ -208,37 +254,60 @@ object TextReplacementEngine {
         rule: Rule,
         segmentIndex: Int,
         captures: Captures,
+        suffixes: List<PastSuffixTable.Entry>,
     ): Match? {
-        if (segmentIndex >= rule.segments.size) return Match(textIndex, captures)
+        if (segmentIndex >= rule.segments.size) {
+            return if (hasWordBoundary(text, textIndex)) Match(textIndex, captures) else null
+        }
         val segment = rule.segments[segmentIndex]
         when (segment.type) {
             SegmentType.LITERAL -> {
                 val end = matchLiteralEnd(text, textIndex, segment.literal!!)
                 return if (end < 0) null else
-                    matchSegments(text, end, rule, segmentIndex + 1, captures)
+                    matchSegments(text, end, rule, segmentIndex + 1, captures, suffixes)
             }
             SegmentType.NEGATION -> {
                 if (textIndex < text.length) {
                     val optionalPrefix = text[textIndex]
                     if (optionalPrefix == '\u0646' || optionalPrefix == '\u0628') {
                         val withPrefix = captures.copy().also { it.negation = optionalPrefix.toString() }
-                        val match = matchSegments(text, textIndex + 1, rule, segmentIndex + 1, withPrefix)
+                        val match = matchSegments(text, textIndex + 1, rule, segmentIndex + 1, withPrefix, suffixes)
                         if (match != null) return match
                     }
                 }
-                return matchSegments(text, textIndex, rule, segmentIndex + 1, captures)
+                return matchSegments(text, textIndex, rule, segmentIndex + 1, captures, suffixes)
             }
             SegmentType.SEPARATOR -> {
                 var end = textIndex
                 while (end < text.length) {
                     val codePoint = text.codePointAt(end)
-                    if (!isSeparator(codePoint)) break
+                    if (!isPatternSeparator(codePoint)) break
                     end += Character.charCount(codePoint)
                 }
                 val withSeparator = captures.copy().also {
                     it.separator = text.substring(textIndex, end)
                 }
-                return matchSegments(text, end, rule, segmentIndex + 1, withSeparator)
+                return matchSegments(text, end, rule, segmentIndex + 1, withSeparator, suffixes)
+            }
+            SegmentType.PAST_SUFFIX -> {
+                for (suffix in suffixes) {
+                    val middle = matchLiteralEnd(text, textIndex, suffix.beforeSeparator)
+                    if (middle < 0) continue
+                    var end = middle
+                    val afterSeparator = suffix.afterSeparator
+                    if (afterSeparator != null) {
+                        while (end < text.length && isPatternSeparator(text[end].code)) end++
+                        end = matchLiteralEnd(text, end, afterSeparator)
+                        if (end < 0) continue
+                    }
+                    val withSuffix = captures.copy().also {
+                        it.pastSuffix = suffix.output.replace("s", text.substring(middle,
+                            if (afterSeparator == null) middle else end - afterSeparator.length))
+                    }
+                    val match = matchSegments(text, end, rule, segmentIndex + 1, withSuffix, suffixes)
+                    if (match != null) return match
+                }
+                return null
             }
             SegmentType.WILDCARD -> {
                 var end = textIndex
@@ -256,7 +325,7 @@ object TextReplacementEngine {
                     val withWildcard = captures.copy().also {
                         it.wildcards[segment.wildcardIndex] = text.substring(textIndex, candidateEnd)
                     }
-                    val match = matchSegments(text, candidateEnd, rule, segmentIndex + 1, withWildcard)
+                    val match = matchSegments(text, candidateEnd, rule, segmentIndex + 1, withWildcard, suffixes)
                     if (match != null) return match
                 }
                 return null
@@ -287,6 +356,7 @@ object TextReplacementEngine {
                 }
                 's' -> { result.append(captures.separator); index++ }
                 'n' -> { result.append(captures.negation); index++ }
+                'p' -> { result.append(captures.pastSuffix); index++ }
                 else -> { result.append(character); index++ }
             }
         }
@@ -340,6 +410,9 @@ object TextReplacementEngine {
 
     private fun isSeparator(codePoint: Int): Boolean = codePoint == 0x200c || Character.isWhitespace(codePoint)
 
+    private fun isPatternSeparator(codePoint: Int): Boolean =
+        codePoint == ' '.code || codePoint == '\t'.code || codePoint == 0x200c
+
     private fun isWildcardCharacter(codePoint: Int): Boolean =
         codePoint == 0x200c || isArabicLetter(codePoint) || isArabicMark(codePoint)
 
@@ -356,7 +429,7 @@ object TextReplacementEngine {
 
     private fun foldCharacter(character: Char): Char = if (character == '\u0622') '\u0627' else character
 
-    private class CompiledRules(rules: List<Rule>) {
+    private class CompiledRules(rules: List<Rule>, val suffixes: List<PastSuffixTable.Entry>) {
         val rules: List<Rule> = Collections.unmodifiableList(ArrayList(rules))
         val byFirstCharacter = HashMap<Char, MutableList<Rule>>()
         val flexibleRules = ArrayList<Rule>()
@@ -368,8 +441,12 @@ object TextReplacementEngine {
                     byFirstCharacter.getOrPut(foldCharacter(first.literal[0])) { ArrayList() }.add(rule)
                     continue
                 }
-                if (first.type == SegmentType.NEGATION) {
-                    byFirstCharacter.getOrPut('\u0646') { ArrayList() }.add(rule)
+                val next = rule.segments.getOrNull(1)
+                if (first.type == SegmentType.NEGATION && next?.type == SegmentType.LITERAL) {
+                    for (character in setOf('ن', 'ب', foldCharacter(next.literal!!.first()))) {
+                        byFirstCharacter.getOrPut(character) { ArrayList() }.add(rule)
+                    }
+                    continue
                 }
                 flexibleRules.add(rule)
             }
@@ -378,27 +455,31 @@ object TextReplacementEngine {
         }
     }
 
-    private enum class SegmentType { LITERAL, WILDCARD, NEGATION, SEPARATOR }
+    private enum class SegmentType { LITERAL, WILDCARD, NEGATION, SEPARATOR, PAST_SUFFIX }
     private class Segment(val type: SegmentType, val literal: String?, val wildcardIndex: Int = 0)
     private class WildcardToken(val index: Int, val endIndex: Int, val nextImplicitIndex: Int)
     private class Rule(
+        val index: Int,
         val source: String,
         val replacement: String,
         val segments: List<Segment>,
         val exceptions: List<String>,
     ) {
         val priority: Int = source.length
+        val pattern: Boolean = segments.any { it.type != SegmentType.LITERAL }
     }
 
     private class Captures {
         val wildcards = HashMap<Int, String>()
         var separator: String = ""
         var negation: String = ""
+        var pastSuffix: String = ""
 
         fun copy() = Captures().also {
             it.wildcards.putAll(wildcards)
             it.separator = separator
             it.negation = negation
+            it.pastSuffix = pastSuffix
         }
     }
 

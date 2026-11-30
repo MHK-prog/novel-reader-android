@@ -57,6 +57,14 @@ internal class ColloquializerSettingsScreen(private val host: MainActivity) {
         })
         content.addView(jsonActions, host.fieldParams())
         addControls(content)
+        val tools = LinearLayout(host).apply { layoutDirection = View.LAYOUT_DIRECTION_RTL }
+        tools.addView(host.textButton("پسوندهای p", "edit", host.PURPLE,
+            Runnable { showSuffixTable() }), LinearLayout.LayoutParams(0, host.dp(48f), 1f))
+        tools.addView(host.textButton("بررسی قوانین", "scan_text", host.SECONDARY_ACCENT,
+            Runnable { auditRules() }), LinearLayout.LayoutParams(0, host.dp(48f), 1f).apply {
+            leftMargin = host.dp(7f)
+        })
+        content.addView(tools, host.fieldParams())
 
         if (!installed) {
             val empty = host.text("هنوز فایل قوانینی انتخاب نشده است.", 14, host.MUTED).apply {
@@ -327,7 +335,8 @@ internal class ColloquializerSettingsScreen(private val host: MainActivity) {
     fun showHelp() {
         val help = host.text(
             "در هر قانون، عبارت مبدأ با عبارت مقصد جایگزین می‌شود. x اولین رشته از حروف فارسی را می‌گیرد؛ x1 دومی و x2 سومی را. می‌توانی هر کدام را در مقصد هم به کار ببری. s هر تعداد فاصله، نیم‌فاصله یا نبود فاصله را می‌پذیرد و n وجود یا نبود «ن» را پوشش می‌دهد.\n\n" +
-                "استثناها را با ویرگول جدا کن تا قانون کنار آن عبارت اجرا نشود. هر متن فقط یک‌بار و بر اساس متن اصلی پردازش می‌شود؛ مقصد یک قانون دوباره وارد پردازش نمی‌شود.",
+                "m مخفف nمیs است. n «ن»، «ب» یا نبود هر دو را می‌گیرد. در جفت «mرفتp ← mرفتp»، مقدار p در مقصد از جدول پسوندهای p می‌آید؛ مثلاً «نمی‌رفته‌اید» به «نمی‌رفتین» تبدیل می‌شود. جدول روی همین دستگاه ذخیره می‌شود و از فایل JSON جفت‌ها جداست.\n\n" +
+                "استثناها را با ویرگول جدا کن. متن هر بار فقط بر اساس ورودی پردازش می‌شود؛ نتیجهٔ یک قانون دوباره پردازش نمی‌شود.",
             14, host.TEXT
         ).apply {
             gravity = Gravity.RIGHT or Gravity.CENTER_VERTICAL
@@ -341,6 +350,103 @@ internal class ColloquializerSettingsScreen(private val host: MainActivity) {
             .create()
         dialog.show()
         host.styleDialogWindow(dialog)
+    }
+
+    private fun showSuffixTable() {
+        val store = host.colloquializerStore
+        val field = host.edit("ورودی => خروجی", true).apply {
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or
+                android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE or
+                android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            setText(store.suffixTable())
+            setRtlAlignment()
+            gravity = Gravity.TOP or Gravity.RIGHT
+            minLines = 4
+            maxLines = 9
+        }
+        val form = LinearLayout(host).apply { orientation = LinearLayout.VERTICAL }
+        form.addView(host.text("هر ردیف: ورودی => خروجی. ∅ یعنی خالی؛ s یعنی فاصلهٔ اختیاری.", 14, host.TEXT)
+            .apply { setRtlAlignment() })
+        form.addView(field, LinearLayout.LayoutParams(-1, -2))
+        val dialog = AlertDialog.Builder(host).setTitle("پسوندهای p")
+            .setView(host.dialogPadding(form))
+            .setNegativeButton("لغو", null)
+            .setNeutralButton("پیش‌فرض", null)
+            .setPositiveButton("ذخیره", null)
+            .create()
+        dialog.show()
+        host.styleDialogWindow(dialog)
+        dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener { field.setText(PastSuffixTable.defaults) }
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+            try {
+                store.saveSuffixTable(field.text.toString())
+                dialog.dismiss()
+            } catch (error: IllegalArgumentException) {
+                field.error = error.message
+            }
+        }
+    }
+
+    private fun auditRules() {
+        val store = host.colloquializerStore
+        val progress = AlertDialog.Builder(host).setMessage("در حال بررسی قوانین…")
+            .setNegativeButton("لغو", null).show()
+        host.styleDialogWindow(progress)
+        Thread {
+            val result = runCatching {
+                val snapshot = store.readRules()
+                val suffixes = store.suffixTable()
+                Triple(snapshot, suffixes, TextReplacementEngine.coveredRules(snapshot, suffixes))
+            }
+            host.runOnUiThread {
+                if (!progress.isShowing || host.isFinishing || host.isDestroyed) return@runOnUiThread
+                progress.dismiss()
+                result.onSuccess { (snapshot, suffixes, matches) ->
+                    showAuditResults(snapshot, suffixes, matches)
+                }.onFailure { host.toast("بررسی قوانین ناموفق بود: " + it.message.orEmpty()) }
+            }
+        }.start()
+    }
+
+    private fun showAuditResults(snapshot: String, suffixes: String, matches: List<TextReplacementEngine.Overlap>) {
+        if (matches.isEmpty()) {
+            host.toast("قانون هم‌پوشان پیدا نشد.")
+            return
+        }
+        val rules = JSONArray(snapshot)
+        val checked = BooleanArray(matches.size)
+        val labels = matches.map { match ->
+            val pair = rules.getJSONArray(match.index)
+            "${pair.getString(0)} ← ${pair.getString(1)}\nپوشش: ${match.broaderSource}"
+        }.toTypedArray()
+        val dialog = AlertDialog.Builder(host)
+            .setTitle("قوانین هم‌پوشان")
+            .setMultiChoiceItems(labels, checked) { _, position, selected -> checked[position] = selected }
+            .setNegativeButton("نگه داشتن", null)
+            .setPositiveButton("حذف موارد انتخابی", null)
+            .create()
+        dialog.show()
+        host.styleDialogWindow(dialog)
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+            val removed = matches.indices.filter { checked[it] }.map { matches[it].index }.toSet()
+            if (removed.isEmpty()) return@setOnClickListener
+            val store = host.colloquializerStore
+            try {
+                if (store.readRules() != snapshot || store.suffixTable() != suffixes) {
+                    host.toast("قوانین تغییر کرده‌اند؛ دوباره بررسی کن.")
+                } else {
+                    val remaining = JSONArray()
+                    for (index in 0 until rules.length()) if (index !in removed) remaining.put(rules.get(index))
+                    val enabled = store.isEnabled()
+                    store.saveRules(remaining.toString())
+                    store.setEnabled(enabled)
+                    show()
+                }
+                dialog.dismiss()
+            } catch (error: Exception) {
+                host.toast("حذف قوانین ناموفق بود: " + error.message.orEmpty())
+            }
+        }
     }
 
     private fun showEditRule(rules: ArrayList<ColloquializerRule>, index: Int, refresh: () -> Unit) {

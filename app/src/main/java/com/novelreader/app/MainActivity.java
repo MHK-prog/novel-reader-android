@@ -2811,8 +2811,8 @@ public final class MainActivity extends Activity {
                         putReplacementPair(rules, ruleSource, replacement, exceptions);
                         colloquializerStore.saveRules(rules.toString());
                     }
-                    String updated = TextReplacementEngine.transform(current, singlePair.toString());
-                    String transformedPrefix = TextReplacementEngine.transform(
+                    String updated = colloquializerStore.transform(current, singlePair.toString());
+                    String transformedPrefix = colloquializerStore.transform(
                             current.substring(0, safeStart), singlePair.toString());
                     applyChapterText(updated, Math.min(transformedPrefix.length()
                             + replacement.length(), updated.length()));

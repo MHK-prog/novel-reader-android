@@ -43,7 +43,18 @@ class ColloquializerStore(
     }
 
     @Throws(Exception::class)
-    fun transform(input: String): String = TextReplacementEngine.transform(input, readRules())
+    fun transform(input: String): String = transform(input, readRules())
+
+    @Throws(JSONException::class)
+    fun transform(input: String, rulesJson: String): String =
+        TextReplacementEngine.transform(input, rulesJson, suffixTable())
+
+    internal fun suffixTable(): String = preferences.getString(SUFFIX_TABLE_KEY, null) ?: PastSuffixTable.defaults
+
+    internal fun saveSuffixTable(table: String) {
+        PastSuffixTable.parse(table)
+        preferences.edit().putString(SUFFIX_TABLE_KEY, table.trim()).apply()
+    }
 
     @Throws(JSONException::class, IOException::class)
     private fun validateRules(rulesJson: String) {
@@ -67,7 +78,7 @@ class ColloquializerStore(
                 }
             }
         }
-        TextReplacementEngine.transform("", pairs.toString())
+        transform("", pairs.toString())
     }
 
     private fun ensureRulesFile(): File {
@@ -91,6 +102,7 @@ class ColloquializerStore(
         private const val STORAGE_ID = "colloquializer"
         private const val RULES_FILE = "rules.json"
         private const val ENABLED_KEY = "enabled.colloquializer"
+        private const val SUFFIX_TABLE_KEY = "colloquializer.past_suffixes"
         private const val MAX_RULES = 10_000
     }
 }
