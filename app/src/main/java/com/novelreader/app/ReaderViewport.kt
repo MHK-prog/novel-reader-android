@@ -36,9 +36,11 @@ internal class ReaderViewport(private val host: MainActivity) {
         editor.visibility = View.VISIBLE
         if (editor.text.toString() != host.chapterText) editor.setText(host.chapterText)
 
-        if (showKeyboard) editor.requestFocus()
-        editor.setSelection(cursorOffset.coerceIn(0, editor.length()))
+        val tappedOffset = cursorOffset.coerceIn(0, editor.length())
+        editor.setSelection(tappedOffset)
         if (showKeyboard) {
+            editor.requestFocus()
+            if (editor.selectionEnd != tappedOffset) editor.setSelection(tappedOffset)
             editor.post {
                 if (host.chapterEditor !== editor || !editor.hasFocus()) return@post
                 val input = host.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
@@ -86,11 +88,7 @@ internal class ReaderViewport(private val host: MainActivity) {
             return Math.round(chapterText.length * position).coerceIn(0, chapterText.length)
         }
 
-        val vertical = (touchY.toInt() - preview.totalPaddingTop).coerceAtLeast(0)
-        val line = layout.getLineForVertical(vertical).coerceIn(0, layout.lineCount - 1)
-        val visibleOffset = layout.getOffsetForHorizontal(line, touchX - preview.totalPaddingLeft)
-            .coerceIn(0, displayed.length)
-        return visibleOffset.coerceIn(0, chapterText.length)
+        return preview.getOffsetForPosition(touchX, touchY).coerceIn(0, chapterText.length)
     }
 
     fun afterLayout(action: Runnable) {
