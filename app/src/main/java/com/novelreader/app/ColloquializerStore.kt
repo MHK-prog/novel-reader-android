@@ -3,106 +3,126 @@ package com.novelreader.app
 import android.content.Context
 import android.content.SharedPreferences
 import org.json.JSONArray
-import org.json.JSONException
-import org.json.JSONObject
 import java.io.File
-import java.io.FileOutputStream
-import java.io.IOException
 
-/** Stores app-owned rules and imports the old extension-folder rules once if present. */
 class ColloquializerStore(
     private val context: Context,
     private val legacyStorage: NovelStorage,
     private val preferences: SharedPreferences,
+    private val database: LibraryRoomDatabase,
 ) {
-    fun isInstalled(): Boolean = ensureRulesFile().isFile
+    private val dao = database.colloquialRules()
+    @Volatile private var ready = false
 
-    fun isEnabled(): Boolean = preferences.getBoolean(ENABLED_KEY, false)
+    fun isInstalled() = rulesReady().let { dao.allRules().isNotEmpty() }
+    fun isEnabled() = preferences.getBoolean("enabled.colloquializer", false)
+    fun setEnabled(enabled: Boolean) = preferences.edit().putBoolean("enabled.colloquializer", enabled).apply()
 
-    fun setEnabled(enabled: Boolean) {
-        preferences.edit().putBoolean(ENABLED_KEY, enabled).apply()
+    fun readRules(): String = allRules().fold(JSONArray()) { array, row -> array.put(row.toPair()) }.toString()
+    internal fun allRules(): List<ColloquialRuleRow> = rulesReady().let { dao.allRules() }
+    internal fun find(source: String): ColloquialRuleRow? = rulesReady().let { dao.find(source.trim()) }
+    internal fun rulesIn(folder: Long) = rulesReady().let { dao.rulesIn(folder) }
+    internal fun foldersIn(parent: Long) = rulesReady().let { dao.foldersIn(parent) }
+
+    internal fun createFolder(parent: Long, name: String) {
+        rulesReady()
+        require(name.isNotBlank()) { "نام پوشه را بنویس." }
+        require(dao.foldersIn(parent).none { it.name.equals(name, true) }) { "پوشه‌ای با این نام وجود دارد." }
+        dao.insertFolder(ColloquialFolderRow(parentId = parent, name = name))
+    }
+
+    internal fun moveRules(ids: Set<Long>, folder: Long) {
+        rulesReady()
+        database.runInTransaction(Runnable { ids.forEach { dao.moveRule(it, folder) } })
+    }
+
+    internal fun deleteRules(ids: Set<Long>) {
+        rulesReady()
+        database.runInTransaction(Runnable { ids.forEach(dao::deleteRule) })
     }
 
     @Throws(Exception::class)
-    fun readRules(): String = ensureRulesFile().readText(Charsets.UTF_8)
-
-    @Throws(Exception::class)
-    fun saveRules(rulesJson: String) {
-        validateRules(rulesJson)
-        val file = ensureRulesFile()
-        val temporary = File(file.parentFile, "$RULES_FILE.tmp")
-        FileOutputStream(temporary).use { output ->
-            output.write(rulesJson.toByteArray(Charsets.UTF_8))
-            output.fd.sync()
-        }
-        if (!temporary.renameTo(file)) {
-            temporary.delete()
-            throw IOException("Could not save colloquializer rules.")
-        }
+    fun savePair(existing: ColloquialRuleRow?, folder: Long, source: String, replacement: String, exceptions: List<String>) {
+        rulesReady()
+        val key = source.trim()
+        require(key.isNotEmpty()) { "عبارت مبدأ خالی است." }
+        val match = dao.find(key)
+        require(existing == null || match == null || match.id == existing.id) { "این عبارت مبدأ از قبل وجود دارد." }
+        val old = existing ?: match
+        val rule = ColloquialRuleRow(old?.id ?: 0, key, replacement, JSONArray(exceptions).toString(), old?.folderId ?: folder)
+        transform("", JSONArray().put(rule.toPair()).toString())
+        if (old == null) dao.insertRules(listOf(rule))
+        else check(dao.updateRule(rule) == 1) { "این جفت دیگر در فهرست نیست." }
         setEnabled(true)
     }
 
     @Throws(Exception::class)
-    fun transform(input: String): String = transform(input, readRules())
-
-    @Throws(JSONException::class)
-    fun transform(input: String, rulesJson: String): String =
-        TextReplacementEngine.transform(input, rulesJson, suffixTable())
-
-    internal fun suffixTable(): String = preferences.getString(SUFFIX_TABLE_KEY, null) ?: PastSuffixTable.defaults
-
-    internal fun saveSuffixTable(table: String) {
-        PastSuffixTable.parse(table)
-        preferences.edit().putString(SUFFIX_TABLE_KEY, table.trim()).apply()
+    fun saveRules(json: String) {
+        rulesReady()
+        val rules = parse(json)
+        transform("", json)
+        database.runInTransaction(Runnable {
+            val existing = dao.allRules().associateBy { it.source }
+            val incoming = rules.mapTo(HashSet()) { it.source }
+            existing.values.filter { it.source !in incoming }.forEach { dao.deleteRule(it.id) }
+            val added = ArrayList<ColloquialRuleRow>()
+            for (rule in rules) {
+                val old = existing[rule.source]
+                if (old == null) added.add(rule)
+                else dao.updateRule(rule.copy(id = old.id, folderId = old.folderId))
+            }
+            if (added.isNotEmpty()) dao.insertRules(added)
+        })
+        if (rules.isNotEmpty()) setEnabled(true)
     }
 
-    @Throws(JSONException::class, IOException::class)
-    private fun validateRules(rulesJson: String) {
-        val pairs = JSONArray(rulesJson)
-        if (pairs.length() > MAX_RULES) throw IOException("Extension rule count is too large.")
-        for (i in 0 until pairs.length()) {
-            val pair = pairs.optJSONArray(i)
-            if (pair == null || pair.length() !in 2..3 ||
-                pair.opt(0) !is String || pair.opt(1) !is String || pair.optString(0).isEmpty()
-            ) {
-                throw IOException("Each text rule must contain source and replacement strings.")
-            }
-            if (pair.length() == 3) {
-                val exceptions = pair.optJSONArray(2)
-                    ?: throw IOException("Text rule exceptions must be an array.")
-                for (j in 0 until exceptions.length()) {
-                    val exception = exceptions.opt(j)
-                    if (exception !is String || exception.trim().isEmpty()) {
-                        throw IOException("Text rule exceptions must be non-empty strings.")
-                    }
-                }
-            }
+    fun transform(text: String): String = transform(text, readRules())
+    fun transform(text: String, json: String): String =
+        TextReplacementEngine.transform(text, json, suffixTable(), prefixTable())
+
+    internal fun suffixTable() = preferences.getString("colloquializer.past_suffixes", null) ?: PastSuffixTable.defaults
+    internal fun prefixTable() = preferences.getString("colloquializer.present_prefixes", null) ?: PastSuffixTable.prefixDefaults
+
+    internal fun saveSuffixTable(value: String) {
+        PastSuffixTable.parse(value)
+        preferences.edit().putString("colloquializer.past_suffixes", value.trim()).apply()
+    }
+
+    internal fun savePrefixTable(value: String) {
+        PastSuffixTable.parsePrefixes(value)
+        preferences.edit().putString("colloquializer.present_prefixes", value.trim()).apply()
+    }
+
+    private fun parse(json: String): List<ColloquialRuleRow> {
+        val array = JSONArray(json)
+        require(array.length() <= 10_000) { "حداکثر ۱۰٬۰۰۰ قانون مجاز است." }
+        val rows = (0 until array.length()).map { index ->
+            val pair = array.getJSONArray(index)
+            require(pair.length() in 2..3 && pair.opt(0) is String && pair.opt(1) is String)
+            val source = pair.getString(0).trim()
+            require(source.isNotEmpty())
+            val values = if (pair.length() == 3) pair.getJSONArray(2) else JSONArray()
+            require((0 until values.length()).all { values.opt(it) is String && values.getString(it).isNotBlank() })
+            ColloquialRuleRow(source = source, replacement = pair.getString(1), exceptions = values.toString())
         }
-        transform("", pairs.toString())
+        return rows.distinctBy { it.source }
     }
 
-    private fun ensureRulesFile(): File {
-        val file = File(context.filesDir, "colloquializer/$RULES_FILE")
-        if (file.isFile) return file
-        file.parentFile?.mkdirs()
-        val legacy = try { legacyStorage.readPluginFile(STORAGE_ID, RULES_FILE) } catch (_: Exception) { null }
-        val contents = if (legacy != null) {
-            try {
-                validateRules(legacy)
-                legacy
-            } catch (_: Exception) {
-                "[]"
+    @Synchronized
+    private fun rulesReady() {
+        if (ready) return
+        if (!preferences.getBoolean("colloquializer.rules_in_room", false)) {
+            val prior = File(context.filesDir, "colloquializer/rules.json")
+            val json = if (prior.isFile) prior.readText() else
+                runCatching { legacyStorage.readPluginFile("colloquializer", "rules.json") }.getOrNull()
+            if (json != null) {
+                val rules = parse(json)
+                database.runInTransaction(Runnable {
+                    if (dao.allRules().isEmpty() && rules.isNotEmpty()) dao.insertRules(rules)
+                })
             }
-        } else "[]"
-        file.writeText(contents, Charsets.UTF_8)
-        return file
-    }
-
-    companion object {
-        private const val STORAGE_ID = "colloquializer"
-        private const val RULES_FILE = "rules.json"
-        private const val ENABLED_KEY = "enabled.colloquializer"
-        private const val SUFFIX_TABLE_KEY = "colloquializer.past_suffixes"
-        private const val MAX_RULES = 10_000
+            preferences.edit().putBoolean("colloquializer.rules_in_room", true).commit()
+        }
+        ready = true
     }
 }

@@ -4,6 +4,7 @@ import android.content.Context
 import android.view.View
 import android.view.ViewTreeObserver
 import android.view.inputmethod.InputMethodManager
+import android.widget.EditText
 
 /** Keeps reader preview/edit transitions and saved scroll position together. */
 internal class ReaderViewport(private val host: MainActivity) {
@@ -35,33 +36,35 @@ internal class ReaderViewport(private val host: MainActivity) {
         editor.visibility = View.VISIBLE
         if (editor.text.toString() != host.chapterText) editor.setText(host.chapterText)
 
-        val requestedCursor = cursorOffset.coerceIn(0, editor.length())
-        host.pendingReaderCursorOffset = requestedCursor
-        editor.setSelection(requestedCursor)
-        afterLayout(Runnable {
-            editor.setSelection(requestedCursor)
-            positionCursorInUpperHalf(requestedCursor)
-            if (showKeyboard && host.chapterEditor != null) {
-                editor.requestFocus()
-                editor.post {
-                    val input = host.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
-                    input?.showSoftInput(editor, InputMethodManager.SHOW_IMPLICIT)
-                    editor.postDelayed({ positionCursorInUpperHalf(requestedCursor) }, 180)
-                }
+        if (showKeyboard) editor.requestFocus()
+        editor.setSelection(cursorOffset.coerceIn(0, editor.length()))
+        if (showKeyboard) {
+            editor.post {
+                if (host.chapterEditor !== editor || !editor.hasFocus()) return@post
+                val input = host.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+                input?.showSoftInput(editor, InputMethodManager.SHOW_IMPLICIT)
             }
-            host.updateProgress()
+        } else afterLayout(Runnable {
+            if (host.chapterEditor === editor) positionCursorInUpperHalf(editor)
         })
     }
 
-    fun positionCursorInUpperHalf(cursorOffset: Int) {
+    fun keepCursorAboveKeyboard(editor: EditText?) {
+        editor?.postOnAnimation {
+            if (host.chapterEditor === editor && host.readerImeVisible && editor.hasFocus()) {
+                positionCursorInUpperHalf(editor)
+            }
+        }
+    }
+
+    private fun positionCursorInUpperHalf(editor: EditText) {
         val scroll = host.readerScroll ?: return
-        val editor = host.chapterEditor ?: return
         if (!host.readerEditing) return
         val layout = editor.layout ?: return
         if (layout.lineCount == 0 || scroll.height <= 0) return
 
-        val safeOffset = cursorOffset.coerceIn(0, editor.length())
-        val line = layout.getLineForOffset(safeOffset).coerceIn(0, layout.lineCount - 1)
+        val cursor = editor.selectionEnd.takeIf { it >= 0 } ?: return
+        val line = layout.getLineForOffset(cursor.coerceAtMost(editor.length()))
         val lineCenter = editor.top + editor.totalPaddingTop +
             (layout.getLineTop(line) + layout.getLineBottom(line)) / 2f
         val range = (readerContentHeight() - scroll.height).coerceAtLeast(0)

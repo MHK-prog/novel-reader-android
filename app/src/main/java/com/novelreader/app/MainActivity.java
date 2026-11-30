@@ -174,7 +174,7 @@ public final class MainActivity extends Activity {
     private Runnable quickHideRunnable;
     private boolean drawerOpen;
     boolean returnToSettingsAfterPicker;
-    private boolean readerImeVisible;
+    boolean readerImeVisible;
     private float readerPreviewTouchX;
     private float readerPreviewTouchY;
     private boolean readerPreviewTouchMoved;
@@ -267,7 +267,6 @@ public final class MainActivity extends Activity {
     private ObjectAnimator splashArtAnimator;
     ImageView bookCoverPreview;
     String pendingCoverName;
-    int pendingReaderCursorOffset = -1;
     SharedPreferences recommendationState;
     private RecommendationStateStore recommendationStateStore;
     ReadingStatsStore readingStats;
@@ -318,7 +317,7 @@ public final class MainActivity extends Activity {
         bookJsonPromptStore = new BookJsonPromptStore(this);
         libraryStore = new RoomLibraryStore(this);
         colloquializerStore = new ColloquializerStore(this, storage,
-                getSharedPreferences("extensions", MODE_PRIVATE));
+                getSharedPreferences("extensions", MODE_PRIVATE), libraryStore.getDatabase());
         chapterColloquializerProcessor = new ChapterColloquializerProcessor(storage, colloquializerStore);
         recommendationState = getSharedPreferences("recommendations", MODE_PRIVATE);
         recommendationStateStore = new RecommendationStateStore(
@@ -950,13 +949,6 @@ public final class MainActivity extends Activity {
     private void showColloquializer() { colloquializerSettingsUi().show(); }
 
     private void showColloquializerHelp() { colloquializerSettingsUi().showHelp(); }
-
-    void showColloquializerPairDialog(String title, String initialSource,
-                                      List<String> initialExceptions, boolean showChapterOption,
-                                      ColloquializerPairAction saveAction) {
-        colloquializerSettingsUi().showPairDialog(
-                title, initialSource, initialExceptions, showChapterOption, saveAction);
-    }
 
     private void importColloquializerRules(Uri uri) { colloquializerSettingsUi().importRules(uri); }
 
@@ -2757,18 +2749,12 @@ public final class MainActivity extends Activity {
         readerScroll.addOnLayoutChangeListener((v, left, top, right, bottomEdge, oldLeft, oldTop, oldRight, oldBottom) -> {
             if (restoringScroll) return;
             if (bottomEdge - top != oldBottom - oldTop) {
+                if (readerImeVisible) readerViewportUi().keepCursorAboveKeyboard(chapterEditor);
                 updateProgress();
             }
         });
-        chapterEditor.setOnFocusChangeListener((v, focused) -> {
-            chapterEditor.setCursorVisible(focused && readerImeVisible);
-            if (focused) chapterEditor.postDelayed(() -> {
-                if (chapterEditor == null || readerScroll == null) return;
-                android.text.Layout layout = chapterEditor.getLayout();
-                int selection = Math.max(0, Math.min(chapterEditor.getSelectionStart(), chapterEditor.length()));
-                if (layout != null) positionReaderCursorInUpperHalf(selection);
-            }, 170);
-        });
+        chapterEditor.setOnFocusChangeListener((v, focused) ->
+                ((EditText) v).setCursorVisible(focused && readerImeVisible));
     }
 
     private ReaderViewport readerViewportUi() {
@@ -2781,9 +2767,6 @@ public final class MainActivity extends Activity {
     private void enterReaderEditMode(boolean showKeyboard, int cursorOffset) {
         readerViewportUi().enterEditMode(showKeyboard, cursorOffset);
     }
-    private void positionReaderCursorInUpperHalf(int cursorOffset) {
-        readerViewportUi().positionCursorInUpperHalf(cursorOffset);
-    }
     private int readerPreviewCursorOffset(float touchX, float touchY) {
         return readerViewportUi().previewCursorOffset(touchX, touchY);
     }
@@ -2794,8 +2777,8 @@ public final class MainActivity extends Activity {
     private void restoreReaderPositionAfterRender() { readerViewportUi().restorePositionAfterRender(); }
 
     private void showSelectedPhraseRuleDialog(int start, String source) {
-        showColloquializerPairDialog("افزودن قانون جایگزینی", source, Collections.emptyList(), true,
-                (ruleSource, replacement, exceptions, onlyThisChapter) -> {
+        colloquializerSettingsUi().showPairDialog("قانون جایگزینی", source, null, true,
+                (existing, ruleSource, replacement, exceptions, onlyThisChapter) -> {
                     if (chapterEditor == null || !"reader".equals(page)) {
                         throw new IllegalStateException("متن Chapter در دسترس نیست.");
                     }
@@ -2805,30 +2788,15 @@ public final class MainActivity extends Activity {
                     JSONArray chapterPair = new JSONArray().put(ruleSource).put(replacement);
                     if (!exceptions.isEmpty()) chapterPair.put(new JSONArray(exceptions));
                     singlePair.put(chapterPair);
-                    if (!onlyThisChapter) {
-                    JSONArray rules = colloquializerStore.isInstalled()
-                            ? new JSONArray(colloquializerStore.readRules()) : new JSONArray();
-                        putReplacementPair(rules, ruleSource, replacement, exceptions);
-                        colloquializerStore.saveRules(rules.toString());
-                    }
                     String updated = colloquializerStore.transform(current, singlePair.toString());
                     String transformedPrefix = colloquializerStore.transform(
                             current.substring(0, safeStart), singlePair.toString());
+                    if (!onlyThisChapter) {
+                        colloquializerStore.savePair(existing, 0L, ruleSource, replacement, exceptions);
+                    }
                     applyChapterText(updated, Math.min(transformedPrefix.length()
                             + replacement.length(), updated.length()));
                 });
-    }
-
-    private void putReplacementPair(JSONArray rules, String source, String replacement,
-                                    List<String> exceptions) throws JSONException {
-        int found = -1;
-        for (int i = 0; i < rules.length(); i++) {
-            JSONArray pair = rules.optJSONArray(i);
-            if (pair != null && source.equals(pair.optString(0))) { found = i; break; }
-        }
-        JSONArray pair = new JSONArray().put(source).put(replacement);
-        if (!exceptions.isEmpty()) pair.put(new JSONArray(exceptions));
-        if (found >= 0) rules.put(found, pair); else rules.put(pair);
     }
 
     void applyChapterText(String updated, int selection) {
@@ -2929,11 +2897,7 @@ public final class MainActivity extends Activity {
         if (visible) {
             if (editor.hasFocus()) {
                 editor.setCursorVisible(true);
-                if (pendingReaderCursorOffset >= 0) {
-                    int cursorOffset = pendingReaderCursorOffset;
-                    editor.post(() -> positionReaderCursorInUpperHalf(cursorOffset));
-                    pendingReaderCursorOffset = -1;
-                }
+                readerViewportUi().keepCursorAboveKeyboard(editor);
             }
             return;
         }
@@ -3551,6 +3515,7 @@ public final class MainActivity extends Activity {
             return;
         }
         if (drawerOpen) { closeDrawer(); return; }
+        if ("colloquializer".equals(page) && colloquializerSettingsUi().onBack()) return;
         if (!selectedAuthorNames.isEmpty() && "authors".equals(page)) {
             selectedAuthorNames.clear();
             refreshAuthorSelection();
